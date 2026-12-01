@@ -4718,18 +4718,24 @@ inline FetchOutcome fetchBody( const std::string& root, const std::string& handl
         return oc;
     }
 
+    // 3b. a DOCUMENT file (pdf/docx/pptx/xlsx, notebook, html, csv) is indexed by its EXTRACTED text: its
+    //     Section spans are offsets into ing.docText, not into the raw bytes, so the body is sliced from that
+    //     text (serving raw PDF/zip bytes would be useless). The staleness check above still hashes the file.
+    const auto         docIt   = ing.docText.find( fileId );
+    const std::string& spanSrc = ( docIt != ing.docText.end() ) ? docIt->second : src;
+
     // 4. the def span is [sigStartByte, endByte) — the exact span --expand/replace_symbol_body use. Degrade,
     //    never assert: an insane span refuses rather than slicing out of bounds.
     const std::size_t a = s.sigStartByte, b = s.endByte;
-    if( !( a < b && b <= src.size() ) )
+    if( !( a < b && b <= spanSrc.size() ) )
     {
         oc.ok = false; oc.errCode = -32603;
         oc.message = "definition span for handle '" + handle + "' is invalid (a=" + std::to_string( a )
-                   + " b=" + std::to_string( b ) + " size=" + std::to_string( src.size() ) + ")";
+                   + " b=" + std::to_string( b ) + " size=" + std::to_string( spanSrc.size() ) + ")";
         return oc;
     }
 
-    const std::string fullBody( src.data() + a, b - a );
+    const std::string fullBody( spanSrc.data() + a, b - a );
 
     // 5. optional partial-range slice (Feature 2). No range → the whole body (backward-compatible). A range
     //    with a start past the last line is a CLEAR out-of-range refusal, never an out-of-bounds slice.
