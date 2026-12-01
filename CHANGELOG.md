@@ -17,6 +17,14 @@
 - **prove_change:** shows the refusal reason instead of only section headings.
 - **whereis:** a zero over committed trees for a symbol the working tree defines now says
   `r="working-tree-only"` instead of looking like a missing symbol.
+- **Documents with structure:** Word, PDF, PowerPoint and Excel files (converted by markitdown when it is
+  installed) now get one Section per heading, slide title or sheet, scoped under its parent heading, instead of
+  one whole-file blob; backticked names in them link to code like in Markdown. `fetch_body` on a document
+  section returns that section's extracted text (it used to slice the raw file bytes). Edits still refuse
+  document sections. CSV, HTML and notebooks are unchanged.
+- **Fewer tokens on big tables:** in converted Excel, Word, PDF and PowerPoint files, a table with more than 20
+  rows keeps its header and first 10 rows plus one line saying how many rows were left out, so a large sheet no
+  longer floods the assistant's context.
 - **Dashboard status page:** optional items that are off (usage and activity not shared by the AI app, the
   optional shared memory service) are no longer shown as amber "needs a look"; they appear only when working.
 - **Docs and setup:** dashboard port can move to 7332/7333; `CONNECT_GEMINI_CODEX.bat` registers the build with

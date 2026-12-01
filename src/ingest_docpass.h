@@ -93,11 +93,118 @@ inline std::string docTextViaBridgeCache( const std::string& path, const std::st
 namespace
 {
 
+// ── documents with structure: the markitdown bridge (pdf/docx/pptx/xlsx) returns MARKDOWN text, so it goes
+//    through the same Markdown lane as a .md file. Every heading (a Word heading, a PowerPoint slide title,
+//    an Excel sheet name) becomes its own Section, scoped under its parent heading, and backticked names
+//    become doc→code links — instead of ONE whole-file Section the assistant has to read in full. Spans are
+//    byte offsets into the extracted text, which is the file's docText override, so fetch_body and the
+//    lexical scorer read the section from the same text. Same memory-safety guard as the .md lane
+//    (mdNestsTooDeep). Returns false (caller keeps the whole-file Section) when the text cannot be parsed.
+//    Pure function of the text ⇒ a warm run reproduces it byte-for-byte.
+// ── large tables in converted documents: markitdown turns every Excel sheet (and every big Word/PDF/PowerPoint
+//    table) into a full Markdown table, so one sheet section could carry thousands of rows the assistant then
+//    reads in full. A table with more than kDocTableCompactAbove data rows keeps its header and its first
+//    kDocTableKeepRows rows, followed by one line saying how many rows were left out — the same idea as the CSV
+//    extractor (columns + a sample). Pure function of the text ⇒ deterministic; the bridge cache keeps the
+//    full text, so changing these limits needs no cache bump.
+inline constexpr std::size_t kDocTableKeepRows     = 10;
+inline constexpr std::size_t kDocTableCompactAbove = 20;
+
+inline bool isDocTableLine( std::string_view line ) noexcept
+{
+    std::size_t i = 0;
+    while( i < line.size() && ( line[ i ] == ' ' || line[ i ] == '\t' ) )
+    {
+        ++i;
+    }
+    return i < line.size() && line[ i ] == '|';
+}
+
+inline std::string compactDocTables( const std::string& text )
+{
+    std::string       out;
+    out.reserve( text.size() );
+    const std::size_t n   = text.size();
+    std::size_t       pos = 0;
+    while( pos < n )
+    {
+        std::size_t eol = text.find( '\n', pos );
+        if( eol == std::string::npos )
+        {
+            eol = n;
+        }
+        const std::size_t next = eol < n ? eol + 1 : n;
+        if( !isDocTableLine( std::string_view( text.data() + pos, eol - pos ) ) )
+        {
+            out.append( text, pos, next - pos );
+            pos = next;
+            continue;
+        }
+        // one table block: consecutive table lines, each kept as [start, end-including-newline)
+        std::vector<std::pair<std::size_t, std::size_t>> rows;
+        std::size_t p = pos;
+        while( p < n )
+        {
+            std::size_t e = text.find( '\n', p );
+            if( e == std::string::npos )
+            {
+                e = n;
+            }
+            if( !isDocTableLine( std::string_view( text.data() + p, e - p ) ) )
+            {
+                break;
+            }
+            const std::size_t rowEnd = e < n ? e + 1 : n;
+            rows.emplace_back( p, rowEnd );
+            p = rowEnd;
+        }
+        const std::size_t headRows = rows.size() >= 2 ? 2 : rows.size();   // header + |---| separator
+        const std::size_t dataRows = rows.size() - headRows;
+        if( dataRows > kDocTableCompactAbove )
+        {
+            for( std::size_t r = 0; r < headRows + kDocTableKeepRows; ++r )
+            {
+                out.append( text, rows[ r ].first, rows[ r ].second - rows[ r ].first );
+            }
+            if( !out.empty() && out.back() != '\n' )
+            {
+                out.push_back( '\n' );
+            }
+            out += "\n(" + std::to_string( dataRows - kDocTableKeepRows ) + " more rows not shown; "
+                 + std::to_string( dataRows ) + " rows in total)\n\n";
+        }
+        else
+        {
+            out.append( text, pos, p - pos );
+        }
+        pos = p;
+    }
+    return out;
+}
+
+inline bool sectionizeDocText( TSParser* mdParser, std::uint32_t fileId, const std::string& text, std::string_view stem,
+                               std::vector<RawDef>& defs, std::vector<RawRef>& refs )
+{
+    if( mdParser == nullptr || text.empty() || mdNestsTooDeep( text ) )
+    {
+        return false;
+    }
+    TreeGuard tree( parseTree( mdParser, text ) );
+    if( tree.get() == nullptr )
+    {
+        return false;
+    }
+    extractMarkdown( fileId, text, stem, ts_tree_root_node( tree.get() ), defs, refs );
+    return !defs.empty();
+}
+
 // ── doc post-pass (P1-B): for every collected document file (notebook/html/csv/…), extract its text and
-//    record it as the docText override + add ONE whole-file Section node so the doc is rankable + recall-
-//    able. Runs OUTSIDE the parse cache (after saveCache, before id-assignment) and is a pure function of
-//    the bytes, so a WARM run reproduces it byte-for-byte — the determinism contract holds for docs too.
-inline void runDocPostPass( IngestResult& result, std::vector<RawDef>& rawDefs, bool cacheEnabled, bool captureValueUses )
+//    record it as the docText override + add its Section nodes so the doc is rankable + recall-able: one per
+//    heading for bridge documents (sectionizeDocText above), else ONE whole-file Section. Runs OUTSIDE the
+//    parse cache (after saveCache, before id-assignment) and is a pure function of the bytes, so a WARM run
+//    reproduces it byte-for-byte — the determinism contract holds for docs too.
+inline void runDocPostPass( IngestResult& result, std::vector<RawDef>& rawDefs, std::vector<RawRef>& rawRefs,
+                            bool cacheEnabled, bool captureValueUses )
 {
     PROFILE_SCOPE_DESCRIBE( "ingest: doc post-pass (extract notebooks/html/csv)" );
 
@@ -123,6 +230,8 @@ inline void runDocPostPass( IngestResult& result, std::vector<RawDef>& rawDefs, 
     std::vector<std::string> docTextOut( ndocs );
     std::vector<char>        docHasText( ndocs, 0 );
     std::vector<RawDefLex>   docLex( ndocs );        // B0.2: per-doc Section stats (rich only), own slot per worker
+    std::vector<std::vector<RawDef>> docSecDefs( ndocs );   // per-heading Sections (bridge docs), own slot per worker
+    std::vector<std::vector<RawRef>> docSecRefs( ndocs );   // their doc links, own slot per worker
     if( ndocs > 0 )
     {
         unsigned hwDoc = std::thread::hardware_concurrency();
@@ -146,6 +255,11 @@ inline void runDocPostPass( IngestResult& result, std::vector<RawDef>& rawDefs, 
                 {
                     docLexScratch.reserve( 1024 );
                 }
+                // One Markdown parser per worker for sectionizeDocText; null ⇒ every doc keeps its whole-file node.
+                ParserGuard       mdPg;
+                const TSLanguage* mdLang   = tree_sitter_markdown();
+                TSParser*         mdParser = ( mdPg.p != nullptr && mdLang != nullptr && grammarAbiOk( mdLang )
+                                               && ts_parser_set_language( mdPg.p, mdLang ) ) ? mdPg.p : nullptr;
                 for( ;; )
                 {
                     const std::size_t di = nextDoc.fetch_add( 1, std::memory_order_relaxed );
@@ -159,9 +273,29 @@ inline void runDocPostPass( IngestResult& result, std::vector<RawDef>& rawDefs, 
                         const std::string   ext = lowerExtensionOf( result.files[ fid ] );
 
                         std::string text = docTextViaBridgeCache( result.files[ fid ], ext, cacheEnabled, fid );
+                        if( !text.empty() && docparse::docKindOf( ext ) == docparse::DocKind::Markitdown )
+                        {
+                            text = compactDocTables( text );   // big sheets/tables: header + first rows + a count
+                            const std::string stem = fs::path( result.files[ fid ] ).stem().string();
+                            if( sectionizeDocText( mdParser, fid, text, stem, docSecDefs[ di ], docSecRefs[ di ] ) )
+                            {
+                                if( captureValueUses )
+                                {
+                                    for( RawDef& sd : docSecDefs[ di ] )
+                                    {
+                                        buildDefLexStats( text, sd.startByte, sd.endByte, docLexScratch, sd.lex );
+                                    }
+                                }
+                            }
+                            else
+                            {   // unparseable: drop any partial output, keep the whole-file Section below
+                                docSecDefs[ di ].clear();
+                                docSecRefs[ di ].clear();
+                            }
+                        }
                         if( !text.empty() )
                         {
-                            if( captureValueUses )
+                            if( captureValueUses && docSecDefs[ di ].empty() )
                             { // whole-file Section span [0, len) — same span the RawDef gets below
                                 buildDefLexStats( text, 0, std::uint32_t( text.size() ), docLexScratch, docLex[ di ] );
                             }
@@ -192,6 +326,20 @@ inline void runDocPostPass( IngestResult& result, std::vector<RawDef>& rawDefs, 
         const std::uint32_t fid = docIds[ di ];
         const std::uint32_t len = static_cast<std::uint32_t>( docTextOut[ di ].size() );
         result.docText[ fid ] = std::move( docTextOut[ di ] );
+
+        // bridge document with headings: its per-heading Sections (they include the whole-file node) + links
+        if( !docSecDefs[ di ].empty() )
+        {
+            for( RawDef& sd : docSecDefs[ di ] )
+            {
+                rawDefs.push_back( std::move( sd ) );
+            }
+            for( RawRef& sr : docSecRefs[ di ] )
+            {
+                rawRefs.push_back( std::move( sr ) );
+            }
+            continue;
+        }
 
         // whole-file Section node (mirrors the markdown file-node). lang=Markdown ⇒ docs-only recall +
         // the Section down-weight; span [0,len) so the lexical scorer indexes the whole extracted body.
